@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.*;
 import java.util.regex.Pattern;
 
@@ -21,6 +22,7 @@ public class Main {
     }
 
     private static final ConcurrentHashMap<String, Entry> store = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Set<OutputStream>> channels = new ConcurrentHashMap<>();
 
     public static void main(String[] args) throws IOException {
         loadAof();
@@ -32,13 +34,12 @@ public class Main {
             StandardOpenOption.APPEND
         );
 
-        // Background active TTL sweeper (runs every 1 second)
         ScheduledExecutorService sweeper = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
         sweeper.scheduleAtFixedRate(Main::sweepExpiredKeys, 1, 1, TimeUnit.SECONDS);
 
         try (ServerSocket serverSocket = new ServerSocket(PORT)) {
             serverSocket.setReuseAddress(true);
-            System.out.println("mini-redis listening on port " + PORT + " (AOF + active TTL sweeper enabled)...");
+            System.out.println("mini-redis listening on port " + PORT + " (AOF + TTL sweeper + Pub/Sub enabled)...");
 
             while (true) {
                 Socket client = serverSocket.accept();
@@ -57,10 +58,12 @@ public class Main {
     }
 
     private static void handleClient(Socket client) {
-        try (
-            BufferedInputStream in = new BufferedInputStream(client.getInputStream());
-            OutputStream out = client.getOutputStream()
-        ) {
+        Set<String> clientChannels = ConcurrentHashMap.newKeySet();
+        OutputStream out = null;
+
+        try (BufferedInputStream in = new BufferedInputStream(client.getInputStream())) {
+            out = client.getOutputStream();
+
             while (true) {
                 List<String> command = readRespArray(in);
                 if (command == null || command.isEmpty()) {
@@ -73,7 +76,9 @@ public class Main {
                         if (command.size() > 1) {
                             writeBulkString(out, command.get(1));
                         } else {
-                            out.write("+PONG\r\n".getBytes(StandardCharsets.UTF_8));
+                            synchronized (out) {
+                                out.write("+PONG\r\n".getBytes(StandardCharsets.UTF_8));
+                            }
                         }
                     }
                     case "ECHO" -> {
@@ -90,7 +95,9 @@ public class Main {
                         } else {
                             Entry entry = getActiveEntry(command.get(1));
                             if (entry == null) {
-                                out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+                                synchronized (out) {
+                                    out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+                                }
                             } else {
                                 writeBulkString(out, entry.value());
                             }
@@ -127,16 +134,89 @@ public class Main {
                             writeInteger(out, count);
                         }
                     }
+                    case "SUBSCRIBE" -> {
+                        if (command.size() < 2) {
+                            writeError(out, "wrong number of arguments for 'subscribe' command");
+                        } else {
+                            for (int i = 1; i < command.size(); i++) {
+                                String channel = command.get(i);
+                                channels.computeIfAbsent(channel, k -> ConcurrentHashMap.newKeySet()).add(out);
+                                clientChannels.add(channel);
+                                writeSubscribeAck(out, channel, clientChannels.size());
+                            }
+                        }
+                    }
+                    case "PUBLISH" -> {
+                        if (command.size() < 3) {
+                            writeError(out, "wrong number of arguments for 'publish' command");
+                        } else {
+                            long delivered = publishMessage(command.get(1), command.get(2));
+                            writeInteger(out, delivered);
+                        }
+                    }
                     default -> writeError(out, "unknown command '" + cmd + "'");
                 }
-                out.flush();
+                synchronized (out) {
+                    out.flush();
+                }
             }
         } catch (IOException e) {
-            // Client closed connection abruptly
+            // Client disconnected
         } finally {
+            if (out != null) {
+                for (String channel : clientChannels) {
+                    Set<OutputStream> subs = channels.get(channel);
+                    if (subs != null) {
+                        subs.remove(out);
+                        if (subs.isEmpty()) {
+                            channels.remove(channel, subs);
+                        }
+                    }
+                }
+            }
             try {
                 client.close();
             } catch (IOException ignored) {}
+        }
+    }
+
+    private static long publishMessage(String channel, String message) {
+        Set<OutputStream> subs = channels.get(channel);
+        if (subs == null || subs.isEmpty()) return 0;
+
+        byte[] chBytes = channel.getBytes(StandardCharsets.UTF_8);
+        byte[] msgBytes = message.getBytes(StandardCharsets.UTF_8);
+        String header = "*3\r\n$7\r\nmessage\r\n$" + chBytes.length + "\r\n";
+        byte[] headerBytes = header.getBytes(StandardCharsets.UTF_8);
+        byte[] midBytes = ("\r\n$" + msgBytes.length + "\r\n").getBytes(StandardCharsets.UTF_8);
+        byte[] endBytes = "\r\n".getBytes(StandardCharsets.UTF_8);
+
+        long count = 0;
+        for (OutputStream sub : subs) {
+            try {
+                synchronized (sub) {
+                    sub.write(headerBytes);
+                    sub.write(chBytes);
+                    sub.write(midBytes);
+                    sub.write(msgBytes);
+                    sub.write(endBytes);
+                    sub.flush();
+                }
+                count++;
+            } catch (IOException e) {
+                subs.remove(sub);
+            }
+        }
+        return count;
+    }
+
+    private static void writeSubscribeAck(OutputStream out, String channel, int subCount) throws IOException {
+        byte[] chBytes = channel.getBytes(StandardCharsets.UTF_8);
+        String resp = "*3\r\n$9\r\nsubscribe\r\n$" + chBytes.length + "\r\n";
+        synchronized (out) {
+            out.write(resp.getBytes(StandardCharsets.UTF_8));
+            out.write(chBytes);
+            out.write(("\r\n:" + subCount + "\r\n").getBytes(StandardCharsets.UTF_8));
         }
     }
 
@@ -171,7 +251,9 @@ public class Main {
             appendAof(command);
         }
         if (out != null) {
-            out.write("+OK\r\n".getBytes(StandardCharsets.UTF_8));
+            synchronized (out) {
+                out.write("+OK\r\n".getBytes(StandardCharsets.UTF_8));
+            }
         }
     }
 
@@ -206,8 +288,7 @@ public class Main {
 
     private static void handleKeys(List<String> command, OutputStream out) throws IOException {
         String glob = command.size() > 1 ? command.get(1) : "*";
-        String regex = globToRegex(glob);
-        Pattern pattern = Pattern.compile(regex);
+        Pattern pattern = Pattern.compile(globToRegex(glob));
 
         List<String> matches = new ArrayList<>();
         store.forEach((key, entry) -> {
@@ -216,9 +297,14 @@ public class Main {
             }
         });
 
-        out.write(("*" + matches.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
-        for (String key : matches) {
-            writeBulkString(out, key);
+        synchronized (out) {
+            out.write(("*" + matches.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
+            for (String key : matches) {
+                byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+                out.write(("$" + bytes.length + "\r\n").getBytes(StandardCharsets.UTF_8));
+                out.write(bytes);
+                out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+            }
         }
     }
 
@@ -341,16 +427,22 @@ public class Main {
 
     private static void writeBulkString(OutputStream out, String value) throws IOException {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        out.write(("$" + bytes.length + "\r\n").getBytes(StandardCharsets.UTF_8));
-        out.write(bytes);
-        out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+        synchronized (out) {
+            out.write(("$" + bytes.length + "\r\n").getBytes(StandardCharsets.UTF_8));
+            out.write(bytes);
+            out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     private static void writeInteger(OutputStream out, long value) throws IOException {
-        out.write((":" + value + "\r\n").getBytes(StandardCharsets.UTF_8));
+        synchronized (out) {
+            out.write((":" + value + "\r\n").getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     private static void writeError(OutputStream out, String message) throws IOException {
-        out.write(("-ERR " + message + "\r\n").getBytes(StandardCharsets.UTF_8));
+        synchronized (out) {
+            out.write(("-ERR " + message + "\r\n").getBytes(StandardCharsets.UTF_8));
+        }
     }
 }
